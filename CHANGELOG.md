@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.14.4
+
+- **The player is properly full screen on phones.** The status bar and the navigation line now
+  hide while a channel, film or episode is playing, and come back when you leave the player.
+  Swipe in from the edge to peek at them. (#67)
+- **Small phone screens are tidier.** In settings, the Done button drops onto its own line
+  instead of being squeezed beside a long title, and rows of buttons and tabs (Categories,
+  Providers, Sync) wrap rather than breaking words letter by letter. With the phone on its side,
+  the menu down the left shows its tabs again. (#68)
+- **Channel manager works on a phone.** Held upright, it now has a search box, sources and
+  categories to swipe through, and the channel list at full width. TVs and tablets keep the
+  two-column layout.
+
+## 0.14.3
+
+- **A recording that was cut short no longer gets stuck as "recording".** If OpenTV was closed
+  or the device restarted mid-recording, the leftover entry could keep channel previews switched
+  off and show "Recording in progress" for good. OpenTV now tidies these up on start: what was
+  saved is kept as a finished recording, and an empty one is marked as failed. Stopping a stuck
+  recording from the list works too. (#31)
+
 ## 0.14.2
 
 - **Protected channels play (JioTV-style playlists).** Playlists that give a channel ClearKey keys
