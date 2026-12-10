@@ -4,11 +4,46 @@ There is no QA department; there is you, your provider and your telly. This page
 count. The app logs everything it does, so a bug report with a log attached is usually a fix
 within the day — and a "works for me" without one is usually nothing.
 
-## The quick loop (with a Mac/PC on the same network)
+## Quick Windows loop: Android TV emulator
 
-```bash
-bash test-run.sh        # reinstalls, launches, records to testrun.log, shows a checklist
+OpenTV is an Android app, not a native Windows app. An emulator runs the Android debug build
+on your PC; it still builds an APK, but you don't need a release build or a physical TV.
+
+One-time setup: install JDK 17 and the current Android SDK command-line tools, set `ANDROID_HOME`
+to the SDK directory, and accept the SDK licenses. In PowerShell, install the emulator and an
+Android TV image, then create a virtual TV (choose another name if `OpenTV_TV` already exists).
+The system image package identifier below uses the Android CLI's `/`-separated package syntax:
+
+```powershell
+& "$env:ANDROID_HOME\cmdline-tools\latest\bin\android.exe" sdk install "emulator"
+& "$env:ANDROID_HOME\cmdline-tools\latest\bin\android.exe" sdk install "system-images/android-36/android-tv/x86_64"
+& "$env:ANDROID_HOME\cmdline-tools\latest\bin\avdmanager.bat" create avd -n OpenTV_TV -k "system-images;android-36;android-tv;x86_64" -d tv_1080p
 ```
+
+Start the emulator and wait for Android TV to finish booting:
+
+```powershell
+Start-Process "$env:ANDROID_HOME\emulator\emulator.exe" -ArgumentList "-avd OpenTV_TV"
+& "$env:ANDROID_HOME\platform-tools\adb.exe" devices
+```
+
+From the repository root, rebuild, install and launch after each change:
+
+```powershell
+.\gradlew.bat :app:assembleGithubDebug
+& "$env:ANDROID_HOME\platform-tools\adb.exe" install -r "app\build\outputs\apk\github\debug\app-github-debug.apk"
+& "$env:ANDROID_HOME\platform-tools\adb.exe" shell am start -n app.opentv.debug/app.opentv.MainActivity
+```
+
+Only run the install and launch commands if the build succeeds. If more than one device is
+connected, set `$env:ANDROID_SERIAL` to the emulator's serial shown by `adb devices` before
+installing and launching. The debug app has its own `app.opentv.debug` package and data;
+reinstalling with `-r` keeps its data. Use the keyboard arrow keys, Enter and Escape to
+exercise remote navigation. Emulator playback, performance, codecs and remote behaviour can
+differ from real TV hardware, so check important changes on a real device too.
+
+To see device logs, run `& "$env:ANDROID_HOME\platform-tools\adb.exe" logcat`. Logs may contain
+sensitive information; review and remove credentials before sharing them.
 
 ## What to test after any change
 
@@ -64,6 +99,6 @@ Interesting lines and what they mean:
 ## Reporting
 
 Open a GitHub issue with: device + Android version, what you did (checklist letter is
-enough), what happened, and the relevant chunk of `testrun.log`. **Strip your provider's
+enough), what happened, and the relevant log output. **Strip your provider's
 URL/username/password first** — logs deliberately never print credentials, but check what
 you paste anyway.
