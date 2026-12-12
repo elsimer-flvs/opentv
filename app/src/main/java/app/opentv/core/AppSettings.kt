@@ -6,6 +6,7 @@
 package app.opentv.core
 
 import android.content.Context
+import android.content.SharedPreferences
 import app.opentv.data.model.StreamKind
 import app.opentv.data.model.StremioAddon
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -234,6 +235,13 @@ class AppSettings private constructor(context: Context) {
     /** Whether the guide preview plays sound (off by default — quieter while browsing). */
     private val _guidePreviewSound = MutableStateFlow(prefs.getBoolean(KEY_PREVIEW_SOUND, false))
     val guidePreviewSound: StateFlow<Boolean> = _guidePreviewSound.asStateFlow()
+
+    /**
+     * Whether the guide and channel list draw programme progress bars and per-channel strength
+     * marks. On by default; switching them off keeps the guide lighter on a slow box (issue #72).
+     */
+    private val _guideIndicators = MutableStateFlow(prefs.getBoolean(KEY_GUIDE_INDICATORS, true))
+    val guideIndicators: StateFlow<Boolean> = _guideIndicators.asStateFlow()
 
     /** The profile whose watch history is active. Defaults to the built-in profile (id 1). */
     private val _activeProfileId = MutableStateFlow(prefs.getLong(KEY_ACTIVE_PROFILE, 1L))
@@ -480,6 +488,11 @@ class AppSettings private constructor(context: Context) {
         _guidePreviewSound.value = enabled
     }
 
+    fun setGuideIndicators(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_GUIDE_INDICATORS, enabled).apply()
+        _guideIndicators.value = enabled
+    }
+
     /** Whether launching the app jumps straight back to the last channel you watched. */
     private val _resumeLastChannel = MutableStateFlow(prefs.getBoolean(KEY_RESUME_LAST, false))
     val resumeLastChannel: StateFlow<Boolean> = _resumeLastChannel.asStateFlow()
@@ -543,6 +556,21 @@ class AppSettings private constructor(context: Context) {
         set(value) { prefs.edit().putBoolean(KEY_RESUME_NEXT, value).apply() }
 
     // ---- Recording behaviour -----------------------------------------------------------------
+
+    /**
+     * The whole recording feature, on or off. On by default, which is how the app has always
+     * behaved. Off is for people who never record and would rather not see a Record button on
+     * every menu: the buttons, the Recordings list and the switch-over banner go, and no alarm is
+     * set. Nothing is deleted — finished recordings stay where they are and bookings wait, unfired,
+     * until this is switched back on.
+     */
+    private val _recordingEnabled = MutableStateFlow(prefs.getBoolean(KEY_REC_ENABLED, true))
+    val recordingEnabled: StateFlow<Boolean> = _recordingEnabled.asStateFlow()
+
+    fun setRecordingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_REC_ENABLED, enabled).apply()
+        _recordingEnabled.value = enabled
+    }
 
     /** Minutes to start a scheduled recording early, so a late start isn't clipped. */
     private val _recordPadStartMinutes = MutableStateFlow(prefs.getInt(KEY_PAD_START, 1))
@@ -616,7 +644,7 @@ class AppSettings private constructor(context: Context) {
         // rather than waiting out the cache TTL — turning a content type on should show it now.
         prefs.edit()
             .putBoolean(KEY_CONTENT_MOVIES, enabled)
-            .putLong(KEY_VOD_SYNCED_AT, 0L)
+            .clearVodSyncStamps()
             .apply()
         _moviesEnabled.value = enabled
     }
@@ -624,7 +652,7 @@ class AppSettings private constructor(context: Context) {
     fun setSeriesEnabled(enabled: Boolean) {
         prefs.edit()
             .putBoolean(KEY_CONTENT_SERIES, enabled)
-            .putLong(KEY_VOD_SYNCED_AT, 0L)
+            .clearVodSyncStamps()
             .apply()
         _seriesEnabled.value = enabled
     }
@@ -822,15 +850,25 @@ class AppSettings private constructor(context: Context) {
     // ---- Catalogue freshness & TMDB ----------------------------------------------------------
 
     /**
-     * When the VOD (movies + series) catalogue was last fetched from the provider, in epoch
-     * millis; 0 = never. A provider's 40k-title VOD list is expensive to re-download and
-     * re-write, so [app.opentv.ui.VodViewModel.ensureVodLoaded] uses this to skip the sync on a
-     * warm launch and show the already-stored rows instantly — the fetch only runs on first load
-     * or once this goes stale. Not a flow: it is read once when Movies/Shows is first opened.
+     * When one source's VOD (movies + series) catalogue was last fetched, in epoch millis; 0 =
+     * never. A provider's 40k-title VOD list is expensive to re-download and re-write, so
+     * [app.opentv.ui.VodViewModel.ensureVodLoaded] uses this to skip the sync on a warm launch and
+     * show the already-stored rows instantly — the fetch only runs on first load or once this goes
+     * stale. Kept per source so one provider that keeps failing does not make the others re-sync
+     * on every launch. Not a flow: it is read once when Movies/Shows is first opened.
      */
-    var vodSyncedAtMillis: Long
-        get() = prefs.getLong(KEY_VOD_SYNCED_AT, 0L)
-        set(value) { prefs.edit().putLong(KEY_VOD_SYNCED_AT, value).apply() }
+    fun vodSyncedAtMillis(sourceId: Long): Long = prefs.getLong("$KEY_VOD_SYNCED_AT:$sourceId", 0L)
+
+    fun setVodSyncedAtMillis(sourceId: Long, value: Long) {
+        prefs.edit().putLong("$KEY_VOD_SYNCED_AT:$sourceId", value).apply()
+    }
+
+    /** Forgets every source's VOD freshness stamp (and the old single stamp), so the next open re-syncs. */
+    private fun SharedPreferences.Editor.clearVodSyncStamps(): SharedPreferences.Editor {
+        prefs.all.keys.filter { it == KEY_VOD_SYNCED_AT || it.startsWith("$KEY_VOD_SYNCED_AT:") }
+            .forEach { remove(it) }
+        return this
+    }
 
     /**
      * The user's own TMDB API key (v3 auth), stored on-device only exactly like provider
@@ -929,6 +967,7 @@ class AppSettings private constructor(context: Context) {
         private const val KEY_GUIDE_HISTORY = "guide_history"
         private const val KEY_PREVIEW_VIDEO = "guide_preview_video"
         private const val KEY_PREVIEW_SOUND = "guide_preview_sound"
+        private const val KEY_GUIDE_INDICATORS = "guide_indicators"
         private const val KEY_PREVIEW_MODE = "guide_preview_mode"
         private const val KEY_PIN_HASH = "parental_pin_hash"
         private const val KEY_HIDDEN_CATS = "hidden_categories"
@@ -980,6 +1019,7 @@ class AppSettings private constructor(context: Context) {
         private const val KEY_PAD_START = "rec_pad_start_min"
         private const val KEY_PAD_END = "rec_pad_end_min"
         private const val KEY_REC_AUTOSWITCH = "rec_auto_switch"
+        private const val KEY_REC_ENABLED = "recording_enabled"
         private const val KEY_LIVE_PAUSE = "live_pause_enabled"
 
         @Volatile private var instance: AppSettings? = null

@@ -86,6 +86,7 @@ fun AppSettingsScreen(
     val previewMode by settings.guidePreviewMode.collectAsState()
     val previewVideo by settings.guidePreviewVideo.collectAsState()
     val previewSound by settings.guidePreviewSound.collectAsState()
+    val guideIndicators by settings.guideIndicators.collectAsState()
     val captions by settings.subtitlesEnabled.collectAsState()
     val systemKeyboard by settings.systemKeyboard.collectAsState()
     val decoder by settings.decoderPreference.collectAsState()
@@ -361,6 +362,12 @@ fun AppSettingsScreen(
                 checked = previewSound,
                 onToggle = settings::setGuidePreviewSound,
             )
+            ToggleRow(
+                title = stringResource(R.string.settings_guide_indicators_title),
+                subtitle = stringResource(R.string.settings_guide_indicators_subtitle),
+                checked = guideIndicators,
+                onToggle = settings::setGuideIndicators,
+            )
             Spacer(Modifier.height(8.dp))
             Text(
                 stringResource(R.string.settings_guide_history_title),
@@ -545,6 +552,7 @@ private val OpenTvLanguages: List<Pair<String, String>> = listOf(
     "de" to "Deutsch",
     "it" to "Italiano",
     "pt" to "Português",
+    "pt-BR" to "Português (Brasil)",
     "nl" to "Nederlands",
     "pl" to "Polski",
     "ru" to "Русский",

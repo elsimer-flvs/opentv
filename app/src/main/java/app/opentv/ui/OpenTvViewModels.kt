@@ -10,6 +10,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.opentv.core.AppSettings
 import app.opentv.core.ServiceLocator
+import app.opentv.data.repo.VodFailure
+import app.opentv.data.repo.describeVodFailure
 import app.opentv.data.repo.liveGroupKey
 import app.opentv.data.model.Category
 import app.opentv.data.repo.moveFavouriteIds
@@ -44,6 +46,7 @@ import app.opentv.sync.SyncClient
 import app.opentv.sync.SyncPosition
 import app.opentv.sync.SyncServer
 import kotlinx.serialization.json.Json
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import android.util.Log
@@ -1426,6 +1429,25 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
 
     @Volatile private var vodRequested = false
 
+    // Why the last load could not fetch movies / shows, per source, when it could not. A source
+    // that loaded (even to an empty list) has no entry, so the screens keep their plain "no
+    // movies" message for it and only say "couldn't load" for a source that actually failed.
+    private val movieFailures = MutableStateFlow<Map<Long, VodFailure>>(emptyMap())
+    private val seriesFailures = MutableStateFlow<Map<Long, VodFailure>>(emptyMap())
+
+    /** The list of sources itself could not be read, so nothing was even asked for. */
+    private val sourceListFailure = MutableStateFlow<VodFailure?>(null)
+
+    /** The failure to show on Movies for the source(s) in view, or null to show its normal state. */
+    val movieLoadFailure: StateFlow<VodFailure?> =
+        combine(movieFailures, selectedVodSource, sourceListFailure, ::visibleVodFailure)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** The failure to show on Shows for the source(s) in view, or null to show its normal state. */
+    val seriesLoadFailure: StateFlow<VodFailure?> =
+        combine(seriesFailures, selectedVodSource, sourceListFailure, ::visibleVodFailure)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
     /** How long a fetched VOD catalogue is trusted before a warm launch re-syncs it. */
     private val VOD_TTL_MILLIS = 12L * 60 * 60 * 1000  // 12 hours
 
@@ -1448,35 +1470,45 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun syncVodIfStale(force: Boolean) {
         val now = System.currentTimeMillis()
 
+        val sources = try {
+            graph.sourceRepository.enabled()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            // Not knowing which providers there are is not the same as them having no movies.
+            sourceListFailure.value = describeVodFailure(t)
+            return
+        }
+        sourceListFailure.value = null
+
         // Warm-launch fast path. The catalogue is persisted in Room, so once it has been fetched
         // there is no reason to re-download and re-upsert a 40k-title list on every launch — that
         // was both the multi-minute "Loading movies & shows…" and the bandwidth hog that starved
-        // the live preview into buffering. When we synced recently and already have rows, skip the
-        // network entirely and just (re)build the home shelves off what is stored.
-        if (!force) {
-            val haveCatalogue = runCatching {
-                graph.catalogRepository.movieCount() + graph.catalogRepository.seriesCount()
-            }.getOrDefault(0) > 0
-            val last = settings.vodSyncedAtMillis
-            val fresh = last > 0 && now - last < VOD_TTL_MILLIS
-            if (haveCatalogue && fresh) {
-                loadHomeFeeds()
-                return
-            }
+        // the live preview into buffering. Only sources whose stamp has lapsed are fetched; the
+        // stamp is per source so one provider that keeps failing does not drag the others along.
+        val due = if (force) sources else sources.filter { source ->
+            val last = settings.vodSyncedAtMillis(source.id)
+            !(last > 0 && now - last < VOD_TTL_MILLIS)
+        }
+        if (due.isEmpty()) {
+            loadHomeFeeds()
+            return
         }
 
         _vodLoading.value = true
-        val synced = StatusBus.during("Loading movies & shows…") {
-            runCatching {
-                for (source in graph.sourceRepository.enabled()) {
-                    graph.catalogRepository.syncVod(source, now)
-                }
-            }.isSuccess
+        StatusBus.during("Loading movies & shows…") {
+            for (source in due) {
+                // Never throws; null for a source kind with no VOD here.
+                val report = graph.catalogRepository.syncVod(source, now)
+                movieFailures.value = movieFailures.value.withFailure(source.id, report?.movies)
+                seriesFailures.value = seriesFailures.value.withFailure(source.id, report?.series)
+                // Stamp unless a retry might do better (a timeout, no connection, or a fallback
+                // that left most categories out). A provider that simply has no movies or series
+                // is stamped like any other, so it is not re-fetched on every launch.
+                if (report == null || report.canStampFresh) settings.setVodSyncedAtMillis(source.id, now)
+            }
         }
         _vodLoading.value = false
-        // Stamp the cache only when the fetch actually succeeded, so a failed sync retries on the
-        // next open instead of being remembered as "fresh" and leaving the user with no catalogue.
-        if (synced) settings.vodSyncedAtMillis = now
         // The catalogue may have grown — recompute the computed home rows off the fresh data.
         loadHomeFeeds()
     }
@@ -1904,11 +1936,17 @@ class CategoriesViewModel(app: Application) : AndroidViewModel(app) {
         val isHidden: Boolean,
         /** Live TV only: every [AppSettings.categoryKey] folded into this group, which hiding switches off. */
         val categoryKeys: List<String> = emptyList(),
+        /**
+         * What the saved order stores for this row. Usually [key]; in Original mode it's the provider's
+         * category id, as the Live TV rail sorts by, while [key] stays unique across providers.
+         */
+        val orderKey: String = key,
     )
 
     private data class Params(
         val kind: StreamKind,
         val sourceId: Long?,
+        val mode: AppSettings.PlaylistMode,
         val hiddenLive: Set<String>,
         val orderLive: List<String>,
         val hiddenMovie: Set<String>,
@@ -1925,7 +1963,7 @@ class CategoriesViewModel(app: Application) : AndroidViewModel(app) {
     @OptIn(ExperimentalCoroutinesApi::class)
     val categories: StateFlow<List<CategoryItem>> =
         combine(
-            combine(selectedKind, selectedSource) { kind, sourceId -> kind to sourceId },
+            combine(selectedKind, selectedSource, settings.playlistMode, ::Triple),
             combine(settings.offCategories, settings.liveCategoryOrder, ::CategoryPreferences),
             combine(settings.userHiddenMovieCategories, settings.movieCategoryOrder, ::CategoryPreferences),
             combine(settings.userHiddenSeriesCategories, settings.seriesCategoryOrder, ::CategoryPreferences),
@@ -1933,6 +1971,7 @@ class CategoriesViewModel(app: Application) : AndroidViewModel(app) {
             Params(
                 kind = selection.first,
                 sourceId = selection.second,
+                mode = selection.third,
                 hiddenLive = live.hidden,
                 orderLive = live.order,
                 hiddenMovie = movies.hidden,
@@ -1944,7 +1983,28 @@ class CategoriesViewModel(app: Application) : AndroidViewModel(app) {
             graph.catalogRepository.observeCategories(p.kind).map { raw ->
                 val scoped = if (p.sourceId == null) raw else raw.filter { it.sourceId == p.sourceId }
                 when (p.kind) {
-                    StreamKind.LIVE -> {
+                    // Original mode lists every provider category under its own name, as the Live TV
+                    // rail does in that mode, so prefixes like "UK|" stay visible here too (#89).
+                    StreamKind.LIVE -> if (p.mode == AppSettings.PlaylistMode.ORIGINAL) {
+                        val groups = scoped.map {
+                            ChannelsViewModel.CategoryGroup(
+                                it.id,
+                                it.name,
+                                listOf(it.id),
+                                listOf(AppSettings.categoryKey(it.sourceId, it.id)),
+                            )
+                        }
+                        sortLiveCategories(groups, p.orderLive).map { g ->
+                            val key = g.categoryKeys.single()
+                            CategoryItem(
+                                key = key,
+                                label = g.label,
+                                isHidden = key in p.hiddenLive,
+                                categoryKeys = g.categoryKeys,
+                                orderKey = g.key,
+                            )
+                        }
+                    } else {
                         val sorted = sortLiveCategories(foldLiveCategories(scoped), p.orderLive)
                         val keysByGroup = scoped.groupBy { liveGroupKey(it) }
                             .mapValues { (_, cats) -> cats.map { AppSettings.categoryKey(it.sourceId, it.id) } }
@@ -2020,13 +2080,17 @@ class CategoriesViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun moveCategory(key: String, delta: Int) {
-        val currentKeys = categories.value.map { it.key }
+        // Saved order is by orderKey; two providers can share a category id in Original mode, so
+        // those rows share one place in the order.
+        val items = categories.value
+        val orderKey = items.firstOrNull { it.key == key }?.orderKey ?: return
+        val currentKeys = items.map { it.orderKey }.distinct()
         val savedOrder = when (selectedKind.value) {
             StreamKind.LIVE -> settings.liveCategoryOrder.value
             StreamKind.MOVIE -> settings.movieCategoryOrder.value
             StreamKind.SERIES -> settings.seriesCategoryOrder.value
         }
-        val mergedOrder = reorderVisibleCategories(currentKeys, savedOrder, key, delta) ?: return
+        val mergedOrder = reorderVisibleCategories(currentKeys, savedOrder, orderKey, delta) ?: return
         when (selectedKind.value) {
             StreamKind.LIVE -> settings.setLiveCategoryOrder(mergedOrder)
             StreamKind.MOVIE -> settings.setMovieCategoryOrder(mergedOrder)
@@ -2065,3 +2129,18 @@ class CategoriesViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun visibleLiveKeys(): List<String> = categories.value.flatMap { it.categoryKeys }
 }
+
+/** [this] with [sourceId]'s entry set to [failure], or removed when it loaded. */
+private fun Map<Long, VodFailure>.withFailure(sourceId: Long, failure: VodFailure?): Map<Long, VodFailure> =
+    if (failure == null) this - sourceId else this + (sourceId to failure)
+
+/**
+ * The load failure for what the Movies or Shows screen is showing: the selected source's own, or
+ * with every source shown, any source's. A source that loaded — even to nothing — shows nothing.
+ */
+internal fun visibleVodFailure(
+    failures: Map<Long, VodFailure>,
+    selectedSource: Long?,
+    sourceListFailure: VodFailure?,
+): VodFailure? = sourceListFailure
+    ?: if (selectedSource != null) failures[selectedSource] else failures.values.firstOrNull()

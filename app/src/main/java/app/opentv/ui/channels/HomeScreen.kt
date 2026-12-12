@@ -145,6 +145,7 @@ fun HomeScreen(
     val liveSession = remember { graph.livePlaybackSession }
     val previewMode by settings.guidePreviewMode.collectAsState()
     val channelLayout by settings.channelLayout.collectAsState()
+    val guideIndicators by settings.guideIndicators.collectAsState()
 
     val categories by viewModel.visibleCategoryGroups.collectAsState()
     val rows by viewModel.rows.collectAsState()
@@ -171,10 +172,17 @@ fun HomeScreen(
     var returnFilterResetAttempted by remember { mutableStateOf(true) }
     var guideFocusTargetKey by remember { mutableStateOf<Any?>(null) }
     var guideFocusRequestId by remember { mutableIntStateOf(0) }
+    // The screen's clock, for drawing: the real time at each tick, and it only ticks on the minute
+    // boundary (and on resume). It is the only clock the guide reads, so rows given a time that
+    // only moves once a minute can be skipped on every d-pad press in between (issue #2).
+    // Decisions that need the time to the second (what can be recorded now, what is still to
+    // come) read the wall clock themselves.
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     // Recording from the guide: what's capturing now, and a scope to kick a capture off.
     val activeRecordings by graph.recordingRepository.observeActive().collectAsState(initial = emptyList())
+    // Settings → Recordings can switch the whole feature off; every Record action below asks.
+    val recordingEnabled by settings.recordingEnabled.collectAsState()
     val recordScope = rememberCoroutineScope()
     // The programme the user pressed OK on in the grid — drives the per-programme record menu.
     var recordTarget by remember { mutableStateOf<Pair<ChannelsViewModel.Row, Programme>?>(null) }
@@ -260,15 +268,6 @@ fun HomeScreen(
     }
 
     val directionRepeatGate = remember { GuideDirectionRepeatGate() }
-
-    // Re-evaluate "now" once a minute so progress bars advance without leaving the screen.
-    LaunchedEffect(Unit) {
-        while (true) {
-            nowMillis = System.currentTimeMillis()
-            viewModel.tick()
-            delay(60_000)
-        }
-    }
 
     // If the currently selected category gets hidden in settings, return to All Channels.
     LaunchedEffect(categories, selectedCategory) {
@@ -389,6 +388,18 @@ fun HomeScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Advance "now" on each minute boundary so progress bars and the live block move without
+    // leaving the screen. Restarted on every resume, so coming back from the player, another app
+    // or standby shows the right time at once instead of up to a minute late.
+    LaunchedEffect(resumeCount) {
+        while (true) {
+            val wall = System.currentTimeMillis()
+            nowMillis = wall
+            viewModel.tick()
+            delay(GuideClock.millisUntilNextMinute(wall))
+        }
     }
 
     // Hold the screen awake while the guide's live preview is playing — otherwise the box's
@@ -693,6 +704,7 @@ fun HomeScreen(
                     isRecording = highlightedRow?.primary?.id?.let { id ->
                         activeRecordings.any { it.channelId == id }
                     } == true,
+                    recordingEnabled = recordingEnabled,
                     onRecord = { recordSelected() },
                     dayLabel = dayLabel,
                     canGoPrevDay = guideDayOffset > 0,
@@ -735,6 +747,8 @@ fun HomeScreen(
                             onOpenRowOptions = { row -> channelMenu = row },
                             onRowOptionsRelease = {},
                             onFocusRow = { highlightedRow = it },
+                            nowMillis = nowMillis,
+                            showIndicators = guideIndicators,
                             modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
                         )
                     } else if (channelLayout == AppSettings.ChannelLayout.LIST) {
@@ -752,13 +766,16 @@ fun HomeScreen(
                                 releaseChannelMenuSelectGuardAfterEventTail()
                             },
                             onFocusRow = onFocusChannel,
+                            nowMillis = nowMillis,
                             onExitLeftFromChannel = onExitLeftChannel,
+                            showIndicators = guideIndicators,
                             modifier = Modifier.weight(1f).padding(start = 12.dp, end = 12.dp),
                         )
                     } else {
                         GuideGrid(
                             rows = rows,
                             windowStartMillis = windowStart,
+                            nowMillis = nowMillis,
                             dayOffset = guideDayOffset,
                             selectedKey = highlightedRow?.key,
                             focusRequestKey = guideFocusTargetKey,
@@ -776,6 +793,7 @@ fun HomeScreen(
                             onFocusRow = onFocusChannel,
                             onProgramme = { row, programme -> recordTarget = row to programme },
                             onExitLeftFromChannel = onExitLeftChannel,
+                            showIndicators = guideIndicators,
                             modifier = Modifier.weight(1f).padding(start = 12.dp, end = 12.dp),
                         )
                     }
@@ -802,7 +820,10 @@ fun HomeScreen(
                 chosenVariant = sourceOptions.firstOrNull { it.sourceId == channel.sourceId } ?: sourceOptions.first()
             }
         }
-        val liveNow = nowMillis in programme.startUtcMillis until programme.endUtcMillis
+        // The real time, not the drawing clock: a programme that began seconds ago is live now.
+        // Re-read when the dialog opens and on each tick, so it stays right while it is open.
+        val decisionNow = remember(programme, nowMillis) { System.currentTimeMillis() }
+        val liveNow = decisionNow in programme.startUtcMillis until programme.endUtcMillis
         val recordingThis = activeRecordings.firstOrNull { it.channelId == channel.id }
         Dialog(onDismissRequest = { recordTarget = null }) {
             Column(
@@ -828,7 +849,8 @@ fun HomeScreen(
                 )
                 Spacer(Modifier.height(16.dp))
 
-                if (multiSource) {
+                // The provider and quality pickers only steer a recording, so they go with it.
+                if (recordingEnabled && multiSource) {
                     // Record from which provider — keeps the other account free to watch on.
                     Text(
                         stringResource(R.string.rec_record_from),
@@ -847,7 +869,7 @@ fun HomeScreen(
                         }
                     }
                     Spacer(Modifier.height(16.dp))
-                } else if (targetRow.variants.size > 1) {
+                } else if (recordingEnabled && targetRow.variants.size > 1) {
                     Text(
                         stringResource(R.string.rec_quality_label),
                         style = MaterialTheme.typography.labelMedium,
@@ -866,21 +888,28 @@ fun HomeScreen(
                     Spacer(Modifier.height(16.dp))
                 }
 
-                val isPast = programme.endUtcMillis <= nowMillis
-                when {
-                    liveNow && recordingThis != null -> RecordActionRow(stringResource(R.string.rec_stop_recording), primary = true) {
-                        graph.recordingEngine.stop(recordingThis.id)
+                val isPast = programme.endUtcMillis <= decisionNow
+                val action = RecordActionPolicy.programmeAction(
+                    recordingEnabled = recordingEnabled,
+                    liveNow = liveNow,
+                    recordingThis = recordingThis != null,
+                    isPast = isPast,
+                    hasCatchup = channel.tvArchive,
+                )
+                when (action) {
+                    RecordActionPolicy.ProgrammeAction.STOP_RECORDING -> RecordActionRow(stringResource(R.string.rec_stop_recording), primary = true) {
+                        recordingThis?.let { graph.recordingEngine.stop(it.id) }
                         Toast.makeText(context, context.getString(R.string.rec_recording_stopped), Toast.LENGTH_SHORT).show()
                         recordTarget = null
                     }
-                    liveNow -> RecordActionRow(stringResource(R.string.rec_record_now), primary = true) {
+                    RecordActionPolicy.ProgrammeAction.RECORD_NOW -> RecordActionRow(stringResource(R.string.rec_record_now), primary = true) {
                         recordScope.launch { graph.recordingEngine.startChannel(chosenVariant, programme) }
                         Toast.makeText(context, context.getString(R.string.rec_recording_channel, channel.shownName), Toast.LENGTH_LONG).show()
                         promptBackgroundIfNeeded()
                         recordTarget = null
                     }
                     // A finished programme on a catch-up channel plays back from the archive.
-                    isPast && channel.tvArchive -> RecordActionRow(stringResource(R.string.guide_watch_from_start), primary = true) {
+                    RecordActionPolicy.ProgrammeAction.WATCH_FROM_START -> RecordActionRow(stringResource(R.string.guide_watch_from_start), primary = true) {
                         recordScope.launch {
                             val source = graph.sourceRepository.byId(channel.sourceId)
                             // Xtream builds the timeshift path from the login; an M3U playlist that
@@ -901,12 +930,13 @@ fun HomeScreen(
                         }
                         recordTarget = null
                     }
-                    !isPast -> RecordActionRow(stringResource(R.string.rec_schedule_recording), primary = true) {
+                    RecordActionPolicy.ProgrammeAction.SCHEDULE_RECORDING -> RecordActionRow(stringResource(R.string.rec_schedule_recording), primary = true) {
                         recordScope.launch { graph.recordingEngine.scheduleProgramme(chosenVariant, programme) }
                         Toast.makeText(context, context.getString(R.string.rec_scheduled_title, programme.title), Toast.LENGTH_LONG).show()
                         promptBackgroundIfNeeded()
                         recordTarget = null
                     }
+                    null -> Unit
                 }
 
                 // Reminders — only for something that hasn't started yet.
@@ -942,13 +972,15 @@ fun HomeScreen(
                         }
                     }
                 }
-                RecordActionRow(stringResource(R.string.rec_record_series)) {
-                    recordScope.launch {
-                        graph.recordingEngine.recordSeries(channel, programme, targetRow.programmes)
+                if (RecordActionPolicy.offersSeriesLink(recordingEnabled)) {
+                    RecordActionRow(stringResource(R.string.rec_record_series)) {
+                        recordScope.launch {
+                            graph.recordingEngine.recordSeries(channel, programme, targetRow.programmes)
+                        }
+                        Toast.makeText(context, context.getString(R.string.rec_series_recording_set, programme.title), Toast.LENGTH_LONG).show()
+                        promptBackgroundIfNeeded()
+                        recordTarget = null
                     }
-                    Toast.makeText(context, context.getString(R.string.rec_series_recording_set, programme.title), Toast.LENGTH_LONG).show()
-                    promptBackgroundIfNeeded()
-                    recordTarget = null
                 }
                 RecordActionRow(stringResource(R.string.guide_watch_channel)) {
                     recordTarget = null
@@ -1000,7 +1032,9 @@ fun HomeScreen(
         val channel = menuRow.primary
         val nowProg = menuRow.now
         val recordingThis = activeRecordings.firstOrNull { it.channelId == channel.id }
-        val upcoming = menuRow.programmes.filter { it.startUtcMillis > nowMillis }.take(8)
+        // The real time, as in the record dialog: what has already started is not "upcoming".
+        val menuNow = remember(menuRow, nowMillis) { System.currentTimeMillis() }
+        val upcoming = menuRow.programmes.filter { it.startUtcMillis > menuNow }.take(8)
         val heldPressFocusRequester = remember(menuRow.key) { FocusRequester() }
         Dialog(
             onDismissRequest = {
@@ -1115,17 +1149,16 @@ fun HomeScreen(
                         channelMenu = null
                         recordScope.launch { ExternalPlayer.play(context, channel, chooser = true) }
                     }
-                    if (recordingThis != null) {
-                        RecordActionRow(
+                    when (RecordActionPolicy.channelAction(recordingEnabled, recordingThis != null)) {
+                        RecordActionPolicy.ChannelAction.STOP_RECORDING -> RecordActionRow(
                             stringResource(R.string.rec_stop_recording),
                             blockActivation = guardChannelMenuSelectUntilRelease,
                         ) {
-                            graph.recordingEngine.stop(recordingThis.id)
+                            recordingThis?.let { graph.recordingEngine.stop(it.id) }
                             Toast.makeText(context, context.getString(R.string.rec_recording_stopped), Toast.LENGTH_SHORT).show()
                             channelMenu = null
                         }
-                    } else {
-                        RecordActionRow(
+                        RecordActionPolicy.ChannelAction.RECORD_NOW -> RecordActionRow(
                             stringResource(R.string.guide_record_now_playing),
                             blockActivation = guardChannelMenuSelectUntilRelease,
                         ) {
@@ -1134,8 +1167,9 @@ fun HomeScreen(
                             promptBackgroundIfNeeded()
                             channelMenu = null
                         }
+                        null -> Unit
                     }
-                    if (nowProg != null) {
+                    if (nowProg != null && RecordActionPolicy.offersSeriesLink(recordingEnabled)) {
                         RecordActionRow(
                             stringResource(R.string.rec_record_series_named, nowProg.title),
                             blockActivation = guardChannelMenuSelectUntilRelease,
