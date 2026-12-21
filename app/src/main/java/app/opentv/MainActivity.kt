@@ -91,6 +91,7 @@ import app.opentv.ui.settings.CategorySettingsScreen
 import app.opentv.ui.settings.PrefixFilterScreen
 import app.opentv.ui.settings.DiagnosticsScreen
 import app.opentv.ui.settings.EpgSettingsScreen
+import app.opentv.ui.settings.LanguageFilterScreen
 import app.opentv.ui.settings.ParentalControlsScreen
 import app.opentv.ui.settings.ProfilesScreen
 import app.opentv.ui.settings.ProvidersScreen
@@ -296,6 +297,7 @@ object Routes {
     const val CHANNELS = "channels"
     const val CATEGORIES = "categories"
     const val PREFIX_FILTER = "prefix-filter"
+    const val LANGUAGE_FILTER = "language-filter"
     const val WEB_MANAGER = "web-manager"
     const val PROFILES = "profiles"
     const val PARENTAL = "parental"
@@ -728,11 +730,18 @@ private fun OpenTvApp(isTelevision: Boolean) {
             }
 
             page(Routes.CATEGORIES) {
-                CategorySettingsScreen(onBack = { navController.popScreen() })
+                CategorySettingsScreen(
+                    onBack = { navController.popScreen() },
+                    onOpenLanguages = { navController.navigate(Routes.LANGUAGE_FILTER) },
+                )
             }
 
             page(Routes.PREFIX_FILTER) {
                 PrefixFilterScreen(onBack = { navController.popScreen() })
+            }
+
+            page(Routes.LANGUAGE_FILTER) {
+                LanguageFilterScreen(onBack = { navController.popScreen() })
             }
 
             page(Routes.WEB_MANAGER) {
