@@ -1024,7 +1024,7 @@ interface ProgrammeDao {
 
 @Dao
 interface MovieDao {
-    @Query("SELECT id, sourceId, categoryId, name FROM movies WHERE id > :after ORDER BY id LIMIT :limit")
+    @Query("SELECT id, sourceId, categoryId, name FROM movies WHERE $MOVIES_ON AND id > :after ORDER BY id LIMIT :limit")
     suspend fun languageRows(after: Long, limit: Int): List<LanguageRow>
 
     @Query(
@@ -1228,7 +1228,7 @@ interface MovieDao {
 
 @Dao
 interface SeriesDao {
-    @Query("SELECT id, sourceId, categoryId, name FROM series WHERE id > :after ORDER BY id LIMIT :limit")
+    @Query("SELECT id, sourceId, categoryId, name FROM series WHERE $SERIES_ON AND id > :after ORDER BY id LIMIT :limit")
     suspend fun languageRows(after: Long, limit: Int): List<LanguageRow>
 
     @Query(
